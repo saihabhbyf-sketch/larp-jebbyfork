@@ -1699,7 +1699,7 @@ impl Store {
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
         // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        if let Some(cap) = kept_cap(f.budget) {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1734,17 +1734,57 @@ impl Store {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
-/// not a number), as much as the card's budget leaves ([`Store::trim`]).
-fn kept_cap() -> Option<u64> {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
-        }
-        cap
-    })
+/// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB. An explicit
+/// value wins; with none, a 512 MiB cap is used for reported card budgets
+/// from 6 through 12 GiB, where the 8-12 GB cards this covers otherwise can
+/// let the kept store grow into unusable heap holes (#889).
+fn kept_cap(budget: u64) -> Option<u64> {
+    // None: no setting, so use the small-card default. Some(None): a setting
+    // was supplied but was not a number, which retains the old no-cap behavior.
+    static SETTING: std::sync::OnceLock<Option<Option<u64>>> = std::sync::OnceLock::new();
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    let setting = SETTING.get_or_init(|| {
+        std::env::var("LARP_KEPT_MIPS_MB")
+            .ok()
+            .map(|value| parse_kept_cap(Some(&value)))
+    });
+    let (cap, automatic) = select_kept_cap(budget, *setting);
+    if let Some(bytes) = cap {
+        REPORTED.call_once(|| {
+            if automatic {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    budget_mb = budget >> 20,
+                    "kept mip levels: automatic cap for a 6-12 GiB card budget"
+                );
+            } else {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)"
+                );
+            }
+        });
+    }
+    cap
+}
+
+const AUTO_KEPT_CAP: u64 = 512 << 20;
+const AUTO_BUDGET_MIN: u64 = 6 << 30;
+const AUTO_BUDGET_MAX: u64 = 12 << 30;
+
+fn automatic_kept_cap(budget: u64) -> Option<u64> {
+    (AUTO_BUDGET_MIN..=AUTO_BUDGET_MAX)
+        .contains(&budget)
+        .then_some(AUTO_KEPT_CAP)
+}
+
+/// An explicit setting wins, including an invalid one (which means no cap),
+/// so users can preserve the previous behavior by setting a non-number.
+fn select_kept_cap(budget: u64, configured: Option<Option<u64>>) -> (Option<u64>, bool) {
+    match configured {
+        Some(cap) => (cap, false),
+        None => (automatic_kept_cap(budget), true),
+    }
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
@@ -1754,7 +1794,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::parse_kept_cap;
+    use super::{automatic_kept_cap, parse_kept_cap, select_kept_cap, AUTO_KEPT_CAP};
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -1766,6 +1806,28 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn the_automatic_cap_covers_small_card_budgets_only() {
+        assert_eq!(automatic_kept_cap((6 << 30) - 1), None);
+        assert_eq!(automatic_kept_cap(6 << 30), Some(AUTO_KEPT_CAP));
+        assert_eq!(automatic_kept_cap(8 << 30), Some(AUTO_KEPT_CAP));
+        assert_eq!(automatic_kept_cap(12 << 30), Some(AUTO_KEPT_CAP));
+        assert_eq!(automatic_kept_cap((12 << 30) + 1), None);
+    }
+
+    #[test]
+    fn an_explicit_setting_overrides_the_automatic_cap() {
+        assert_eq!(
+            select_kept_cap(8 << 30, Some(Some(768 << 20))),
+            (Some(768 << 20), false)
+        );
+        assert_eq!(select_kept_cap(8 << 30, Some(Some(0))), (Some(0), false));
+        // An invalid explicit value keeps the previous no-cap behavior.
+        assert_eq!(select_kept_cap(8 << 30, Some(None)), (None, false));
+        assert_eq!(select_kept_cap(8 << 30, None), (Some(AUTO_KEPT_CAP), true));
+        assert_eq!(select_kept_cap(16 << 30, None), (None, true));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
