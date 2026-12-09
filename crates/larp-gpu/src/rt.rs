@@ -109,9 +109,6 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
-/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
 /// Whether all title ray-tracing views should resolve to the empty top-level structure.
 /// Read once so the setting is consistent for the lifetime of the process.
 fn empty_scene_enabled() -> bool {
@@ -119,6 +116,9 @@ fn empty_scene_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LARP_RT_EMPTY").ok().is_some_and(|v| v.trim() == "1"))
 }
 
+/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+/// says the pool's most used.
 fn pool_bytes() -> u64 {
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
