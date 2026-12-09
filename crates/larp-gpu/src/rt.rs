@@ -112,6 +112,13 @@ use crate::sparse::{Class, Span, Sparse};
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
+/// Whether all title ray-tracing views should resolve to the empty top-level structure.
+/// Read once so the setting is consistent for the lifetime of the process.
+fn empty_scene_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_RT_EMPTY").ok().is_some_and(|v| v.trim() == "1"))
+}
+
 fn pool_bytes() -> u64 {
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
@@ -1219,6 +1226,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    if empty_scene_enabled() {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        // SAFETY: a live buffer.
+        return Some((unsafe { ready.empty.GetGPUVirtualAddress() }, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -1727,7 +1740,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
+    let shown = if empty_scene_enabled() {
         made().map(|r| Shown {
             resource: r.empty.clone(),
             // SAFETY: a live buffer.
@@ -1735,7 +1748,17 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
             span: None,
             holds: None,
         })
-    });
+    } else {
+        s.built.get(&title).cloned().or_else(|| {
+            made().map(|r| Shown {
+                resource: r.empty.clone(),
+                // SAFETY: a live buffer.
+                gpu: unsafe { r.empty.GetGPUVirtualAddress() },
+                span: None,
+                holds: None,
+            })
+        })
+    };
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));
@@ -1773,6 +1796,10 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
+    // Do not let an asynchronous build-completion callback replace the empty views.
+    if empty_scene_enabled() {
+        return;
+    }
     {
         let mut s = heap_slots();
         if let Some(s) = s.as_mut()
@@ -1810,6 +1837,10 @@ struct Remake {
 
 impl Drop for Remake {
     fn drop(&mut self) {
+        // A queued completion must not restore a real structure view in bypass mode.
+        if empty_scene_enabled() {
+            return;
+        }
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
